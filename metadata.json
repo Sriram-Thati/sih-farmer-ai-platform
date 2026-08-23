@@ -1,0 +1,7 @@
+{
+  "name": "Farming Advisor",
+  "description": "An AI-powered decision-support platform for farmers providing crop recommendations, market pricing intelligence, selling timing, profit analysis, risk calculation, weather intelligence, and waste-to-value solutions.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+
