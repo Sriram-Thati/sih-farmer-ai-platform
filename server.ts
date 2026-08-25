@@ -574,7 +574,9 @@ const currentPriceQuintal = liveMandiRecord
     const co2Reduction = Math.round(wasteQuantityKg * cropData.wasteDetails.co2PerKg);
 
     // Fetch live weather
-    const liveWeather = await fetchLiveWeather(location);
+   const liveWeather = await fetchLiveWeather({
+  locationName: location
+});
 
     // Suitability Score for user soil
     const soilScore = cropData.suitabilityScoreBySoil[soil_type.toLowerCase()] || 85;
