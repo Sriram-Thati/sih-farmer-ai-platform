@@ -24,8 +24,68 @@ function getGeminiClient(): GoogleGenAI | null {
   }
   return genAI;
 }
+const KNOWN_REGIONAL_COORDS: Record<string, {
+  name: string;
+  lat: number;
+  lon: number;
+  state: string;
+  country: string;
+  timezone: string;
+}> = {
+  guntur: {
+    name: 'Guntur',
+    lat: 16.3067,
+    lon: 80.4365,
+    state: 'Andhra Pradesh',
+    country: 'India',
+    timezone: 'Asia/Kolkata'
+  },
+  vijayawada: {
+    name: 'Vijayawada',
+    lat: 16.5062,
+    lon: 80.6480,
+    state: 'Andhra Pradesh',
+    country: 'India',
+    timezone: 'Asia/Kolkata'
+  }
+};
+const weatherCache = new Map<string, {
+  data: any;
+  timestamp: number;
+}>();
+function degToCompass(deg: number): string {
+  const directions = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const index = Math.round(deg / 45) % 8;
+  return directions[index];
+}
+async function searchGeocoding(location: string) {
+  const url =
+    `https://geocoding-api.open-meteo.com/v1/search` +
+    `?name=${encodeURIComponent(location)}` +
+    `&count=5` +
+    `&language=en` +
+    `&format=json`;
 
-// Weather Code to Readable condition + icon
+  const response = await fetch(url);
+
+  if (!response.ok) {
+    throw new Error(`Geocoding failed: ${response.status}`);
+  }
+
+  const data = await response.json();
+
+  return data.results || [];
+}
+function formatInTimezone(
+  date: Date,
+  timezone: string,
+  options?: Intl.DateTimeFormatOptions
+): string {
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: timezone,
+    ...options
+  }).format(date);
+}
 function parseWmoWeatherCode(code: number): { condition: string; icon: string; category: string } {
   if (code === 0) return { condition: 'Clear Sky', icon: '☀️', category: 'Sunny' };
   if (code === 1) return { condition: 'Mainly Clear', icon: '🌤️', category: 'Sunny' };
@@ -59,135 +119,385 @@ const INDIAN_CITY_COORDS: Record<string, { lat: number; lon: number; state: stri
   'patna': { lat: 25.5941, lon: 85.1376, state: 'Bihar' },
   'coimbatore': { lat: 11.0168, lon: 76.9558, state: 'Tamil Nadu' }
 };
+// Live Mandi Price Fetcher using data.gov.in
+const mandiCache = new Map<
+  string,
+  { data: any; timestamp: number }
+>();
 
-// Accurate Live Weather Fetcher using Open-Meteo with fallback
-async function fetchLiveWeather(locationName: string) {
-  const cleanLoc = (locationName || 'Guntur').trim();
+async function fetchLiveMandiPrices(
+  state: string,
+  district: string,
+  commodity: string
+) {
+  const API_KEY = process.env.DATA_GOV_API_KEY;
+
+  if (!API_KEY) {
+    console.warn('DATA_GOV_API_KEY is missing');
+    return { records: [] };
+  }
+
+  const cacheKey =
+    `${state}-${district}-${commodity}`.toLowerCase();
+
+  // Use cached data for 10 minutes
+  const cached = mandiCache.get(cacheKey);
+
+  if (cached && Date.now() - cached.timestamp < 10 * 60 * 1000) {
+    console.log(`Mandi cache used: ${district} + ${commodity}`);
+    return cached.data;
+  }
+
+  try {
+    const url =
+      `https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070` +
+      `?api-key=${API_KEY}` +
+      `&format=json` +
+      `&limit=20` +
+      `&filters%5Bstate%5D=${encodeURIComponent(state)}` +
+      `&filters%5Bdistrict%5D=${encodeURIComponent(district)}` +
+      `&filters%5Bcommodity%5D=${encodeURIComponent(commodity)}`;
+
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(15000)
+    });
+
+    if (response.status === 429) {
+      console.warn('Mandi API rate limit reached (429).');
+
+      if (cached) {
+        return cached.data;
+      }
+
+      return { records: [] };
+    }
+
+    if (!response.ok) {
+      throw new Error(`Mandi API error: ${response.status}`);
+    }
+
+    const data = await response.json();
+
+    mandiCache.set(cacheKey, {
+      data,
+      timestamp: Date.now()
+    });
+
+    console.log(
+      `Mandi: ${district} + ${commodity} → ${data.count || 0} records`
+    );
+
+    return data;
+
+  } catch (error) {
+    console.error('Mandi API failed:', error);
+
+    if (cached) {
+      console.log(`Using cached mandi data: ${district} + ${commodity}`);
+      return cached.data;
+    }
+
+    return { records: [] };
+  }
+}
+
+// Accurate Live Weather Fetcher using Open-Meteo
+async function fetchLiveWeather(params: {
+  locationName?: string;
+  lat?: number;
+  lon?: number;
+  state?: string;
+  country?: string;
+  timezone?: string;
+}) {
+  const cleanLoc = (params.locationName || 'Guntur').trim();
   const lowerLoc = cleanLoc.toLowerCase().split(',')[0].trim();
 
-  let lat = 16.3067;
-  let lon = 80.4365;
-  let state = 'Andhra Pradesh';
+  let lat = params.lat;
+  let lon = params.lon;
+  let resolvedName = cleanLoc.split(',')[0].trim();
+  let state = params.state || '';
+  let country = params.country || 'India';
+  let targetTimezone = params.timezone || 'Asia/Kolkata';
 
-  if (INDIAN_CITY_COORDS[lowerLoc]) {
-    lat = INDIAN_CITY_COORDS[lowerLoc].lat;
-    lon = INDIAN_CITY_COORDS[lowerLoc].lon;
-    state = INDIAN_CITY_COORDS[lowerLoc].state;
-  } else {
-    // Try Open-Meteo geocoding
-    try {
-      const geoRes = await fetch(
-        `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(cleanLoc)}&count=1&language=en&format=json`,
-        { signal: AbortSignal.timeout(3000) }
-      );
-      if (geoRes.ok) {
-        const geoData = await geoRes.json();
-        if (geoData.results && geoData.results.length > 0) {
-          lat = geoData.results[0].latitude;
-          lon = geoData.results[0].longitude;
-          state = geoData.results[0].admin1 || state;
-        }
+  // 1. Resolve coordinates if not passed
+  if (lat === undefined || lon === undefined) {
+    if (KNOWN_REGIONAL_COORDS[lowerLoc]) {
+      const info = KNOWN_REGIONAL_COORDS[lowerLoc];
+      lat = info.lat;
+      lon = info.lon;
+      resolvedName = info.name;
+      state = info.state;
+      country = info.country;
+      targetTimezone = info.timezone;
+    } else {
+      const geoResults = await searchGeocoding(cleanLoc);
+      if (geoResults && geoResults.length > 0) {
+        const top = geoResults[0];
+        lat = top.latitude;
+        lon = top.longitude;
+        resolvedName = top.name;
+        state = top.admin1 || state;
+        country = top.country || country;
+        targetTimezone = top.timezone || targetTimezone;
       }
-    } catch (e) {
-      console.warn("Geocoding fetch timeout/error, using default coordinates:", e);
     }
   }
 
-  // Fetch Open-Meteo real meteorological forecast
+  // If coordinates still cannot be found, report clear error without falsifying location
+  if (lat === undefined || lon === undefined) {
+    throw new Error(`Location '${cleanLoc}' could not be resolved. Please check spelling or select from suggestions.`);
+  }
+
+  const cacheKey = `${lat.toFixed(4)},${lon.toFixed(4)}`;
+  const cached = weatherCache.get(cacheKey);
+  const now = Date.now();
+
+  // 2. Query Open-Meteo Forecast API
   try {
     const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,rain,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,uv_index_max&timezone=auto&forecast_days=7`;
-    const weatherRes = await fetch(weatherUrl, { signal: AbortSignal.timeout(4000) });
+    
+    const weatherRes = await fetch(weatherUrl, { signal: AbortSignal.timeout(5000) });
 
     if (weatherRes.ok) {
       const data = await weatherRes.json();
-      const current = data.current;
-      const daily = data.daily;
+      const current = data.current || {};
+      const daily = data.daily || {};
 
-      const currentWmo = parseWmoWeatherCode(current.weather_code || 0);
-      const tempCurrent = Math.round(current.temperature_2m || 28);
-      const humidityCurrent = Math.round(current.relative_humidity_2m || 65);
-      const windSpeed = Math.round(current.wind_speed_10m || 10);
-      const rainExpected = Math.round((daily.precipitation_sum?.[0] || 0) * 10) / 10;
+      const authoritativeTimezone = data.timezone || targetTimezone || 'Asia/Kolkata';
+      const timezoneAbbr = data.timezone_abbreviation || 'IST';
+      const utcOffsetSec = data.utc_offset_seconds ?? 19800;
 
-      const dayNames = ['Today', 'Tomorrow', 'Day 3', 'Day 4', 'Day 5', 'Day 6', 'Day 7'];
-      const forecastDays = (daily.time || []).slice(0, 5).map((dateStr: string, idx: number) => {
+      // Extract validated metrics (ensuring null-safety)
+      const currentTemp = typeof current.temperature_2m === 'number' ? Math.round(current.temperature_2m) : 25;
+      const apparentTemp = typeof current.apparent_temperature === 'number' ? Math.round(current.apparent_temperature) : currentTemp;
+      const humidity = typeof current.relative_humidity_2m === 'number' ? Math.round(current.relative_humidity_2m) : 60;
+      const windSpeed = typeof current.wind_speed_10m === 'number' ? Math.round(current.wind_speed_10m) : 10;
+      const windDirDeg = typeof current.wind_direction_10m === 'number' ? current.wind_direction_10m : 0;
+      const windDirLabel = degToCompass(windDirDeg);
+      const surfacePressure = typeof current.surface_pressure === 'number' ? Math.round(current.surface_pressure) : 1013;
+      const precipCurrent = typeof current.precipitation === 'number' ? Math.round(current.precipitation * 10) / 10 : 0.0;
+      const rainExpectedToday = typeof daily.precipitation_sum?.[0] === 'number' ? Math.round(daily.precipitation_sum[0] * 10) / 10 : 0.0;
+      const uvIndexToday = typeof daily.uv_index_max?.[0] === 'number' ? Math.round(daily.uv_index_max[0]) : 7;
+      
+      const currentWmo = parseWmoWeatherCode(current.weather_code);
+
+      // Extract current ISO and format local timestamps in the authoritative timezone
+      const localTimeIso = current.time ? (current.time.includes('Z') ? current.time : `${current.time}:00Z`) : new Date().toISOString();
+      const nowAtLocation = new Date();
+
+      const currentDateFormatted = formatInTimezone(nowAtLocation, authoritativeTimezone, {
+        weekday: 'short',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric'
+      });
+
+      const currentTimeFormatted = formatInTimezone(nowAtLocation, authoritativeTimezone, {
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true
+      });
+
+      const lastUpdatedFormatted = `${currentDateFormatted}, ${currentTimeFormatted} ${timezoneAbbr}`;
+
+      // Local location date string in "YYYY-MM-DD"
+      const locationTodayDateStr = daily.time?.[0] || nowAtLocation.toISOString().split('T')[0];
+
+      // Parse 7-day forecast days with local day/date labels
+      const dailyTimes: string[] = daily.time || [];
+      const forecastDays = dailyTimes.slice(0, 7).map((dateStr: string, idx: number) => {
+        const [yearStr, monthStr, dayStr] = dateStr.split('-');
+        const forecastDateObj = new Date(Date.UTC(parseInt(yearStr, 10), parseInt(monthStr, 10) - 1, parseInt(dayStr, 10), 12, 0, 0));
+
+        const weekday = new Intl.DateTimeFormat('en-US', { weekday: 'long', timeZone: 'UTC' }).format(forecastDateObj);
+        const weekdayShort = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'UTC' }).format(forecastDateObj);
+        const monthShort = new Intl.DateTimeFormat('en-US', { month: 'short', timeZone: 'UTC' }).format(forecastDateObj);
+        const dayNum = parseInt(dayStr, 10);
+        const formattedDate = `${weekdayShort}, ${monthShort} ${dayNum}`;
+
+        let dayLabel = formattedDate;
+        if (idx === 0) dayLabel = 'Today';
+        else if (idx === 1) dayLabel = 'Tomorrow';
+
         const wCode = daily.weather_code?.[idx] ?? 0;
         const wInfo = parseWmoWeatherCode(wCode);
-        let dayLabel = dayNames[idx] || `Day ${idx + 1}`;
-        if (idx > 1) {
-          const d = new Date(dateStr);
-          dayLabel = d.toLocaleDateString('en-US', { weekday: 'short' });
-        }
+
         return {
-          day: dayLabel,
-          tempMax: Math.round(daily.temperature_2m_max?.[idx] ?? 30),
-          tempMin: Math.round(daily.temperature_2m_min?.[idx] ?? 22),
+          date: dateStr,
+          dayLabel: dayLabel,
+          weekday: weekday,
+          formattedDate: formattedDate,
+          tempMax: Math.round(daily.temperature_2m_max?.[idx] ?? currentTemp + 4),
+          tempMin: Math.round(daily.temperature_2m_min?.[idx] ?? currentTemp - 4),
           condition: wInfo.condition,
+          weatherCode: wCode,
           rainProb: Math.round(daily.precipitation_probability_max?.[idx] ?? 10),
+          precipitationSumMm: Math.round((daily.precipitation_sum?.[idx] ?? 0) * 10) / 10,
+          windSpeedMaxKmh: Math.round(daily.wind_speed_10m_max?.[idx] ?? windSpeed),
+          uvIndexMax: typeof daily.uv_index_max?.[idx] === 'number' ? Math.round(daily.uv_index_max[idx]) : undefined,
           icon: wInfo.icon
         };
       });
 
-      // Agro-meteorological smart alerts based on real telemetry
+      // Grounded Agricultural Decision Calculations from real API metrics
+      const maxRainProbToday = daily.precipitation_probability_max?.[0] ?? 10;
+      const rainSumNext3Days = (daily.precipitation_sum?.slice(0, 3) || []).reduce((acc: number, val: number) => acc + (val || 0), 0);
+      const maxRainProbNext3Days = Math.max(...(daily.precipitation_probability_max?.slice(0, 3) || [0]));
+
+      // 1. Chemical Spray Window
+      let sprayStatus: 'Optimal' | 'Caution' | 'Unfavorable' = 'Optimal';
+      let spraySummary = 'Low drift risk & favorable canopy conditions';
+      let sprayDetails = `Wind speed is ${windSpeed} km/h with low rain probability (${maxRainProbToday}%). Chemical droplets will adhere efficiently without wash-off or drift.`;
+      const idealSprayHours = '06:30 AM - 10:30 AM & 04:30 PM - 06:00 PM';
+
+      if (windSpeed > 18 || maxRainProbToday > 45) {
+        sprayStatus = 'Unfavorable';
+        spraySummary = 'High drift & rain wash risk';
+        sprayDetails = `Wind speed of ${windSpeed} km/h and ${maxRainProbToday}% rain probability present severe pesticide drift and wash-off risks. Delay foliar applications.`;
+      } else if (windSpeed > 13 || humidity > 75 || currentTemp > 34) {
+        sprayStatus = 'Caution';
+        spraySummary = 'Moderate spray conditions';
+        sprayDetails = `Wind at ${windSpeed} km/h or high humidity (${humidity}%). Use coarse nozzles and apply during early morning calm window.`;
+      }
+
+      // 2. Irrigation Advisory
+      let irrigationStatus: 'Recommended' | 'Delay / Skip' | 'Normal' = 'Normal';
+      let irrigationSummary = 'Standard scheduled irrigation';
+      let irrigationDetails = `Expected 3-day rainfall is ${rainSumNext3Days.toFixed(1)} mm. Maintain regular crop root zone moisture.`;
+
+      if (rainSumNext3Days >= 8.0 || maxRainProbNext3Days >= 50) {
+        irrigationStatus = 'Delay / Skip';
+        irrigationSummary = `Rain anticipated (${rainSumNext3Days.toFixed(1)} mm)`;
+        irrigationDetails = `${maxRainProbNext3Days}% rain probability in next 48-72h. Postpone canal/borewell pumping to save electricity/diesel and avoid root waterlogging.`;
+      } else if (currentTemp >= 35 && humidity < 40) {
+        irrigationStatus = 'Recommended';
+        irrigationSummary = 'High evapotranspiration rate';
+        irrigationDetails = `High ambient temperature (${currentTemp}°C) and low humidity accelerate transpiration. Provide light evening irrigation.`;
+      }
+
+      // 3. Harvest & Post-Harvest Drying Advisory
+      let harvestStatus: 'Favorable' | 'Caution' | 'Unfavorable' = 'Favorable';
+      let harvestSummary = 'Clear conditions for harvest & sun drying';
+      let harvestDetails = 'Sun curing yards and field harvesting can proceed safely with low moisture risk.';
+
+      if (maxRainProbNext3Days >= 50 || rainSumNext3Days >= 5.0) {
+        harvestStatus = 'Unfavorable';
+        harvestSummary = 'Rain risk for harvested produce';
+        harvestDetails = 'Protect threshed grain, pods, and chillies under secure tarpaulins. Clear drainage furrows.';
+      } else if (maxRainProbToday > 30) {
+        harvestStatus = 'Caution';
+        harvestSummary = 'Passing cloud cover expected';
+        harvestDetails = 'Keep tarpaulins on standby at drying yards in case of localized convective showers.';
+      }
+
+      // 4. Disease Risk Indicator (Strictly labeled as weather-based risk indicator)
+      let diseaseRiskStatus: 'Low' | 'Moderate' | 'High' = 'Low';
+      let diseaseRiskSummary = 'Weather-based risk indicator: Low';
+      let diseaseRiskDetails = `Relative humidity is ${humidity}% and temperature is ${currentTemp}°C. Fungal spore incubation conditions are currently suppressed.`;
+
+      if (humidity >= 75 && currentTemp >= 20 && currentTemp <= 32) {
+        diseaseRiskStatus = 'High';
+        diseaseRiskSummary = 'Weather-based risk indicator: Elevated Fungal Risk';
+        diseaseRiskDetails = `Prolonged high relative humidity (${humidity}%) and warm temperature (${currentTemp}°C) favor fungal pathogens (e.g. leaf spot, powdery mildew, blight). Monitor leaf under-surfaces.`;
+      } else if (humidity >= 68 || (humidity > 60 && currentTemp > 30)) {
+        diseaseRiskStatus = 'Moderate';
+        diseaseRiskSummary = 'Weather-based risk indicator: Moderate';
+        diseaseRiskDetails = `Moisture levels (${humidity}%) warrant regular visual inspection of lower crop canopy.`;
+      }
+
+      // Dynamic Agronomic Alerts
       const alerts: string[] = [];
-
-      // Spray window calculation
-      if (windSpeed <= 14 && (daily.precipitation_probability_max?.[0] || 0) < 30) {
-        alerts.push(`Optimal Spray Window: 06:30 AM - 10:30 AM. Low wind (${windSpeed} km/h) & low rain probability ensure superior chemical absorption.`);
-      } else if (windSpeed > 18) {
-        alerts.push(`High Wind Drift Alert: Wind speed at ${windSpeed} km/h. Avoid foliar pesticide sprays to prevent chemical drift loss.`);
-      }
-
-      // Rain / Drainage alert
-      const maxRainIn3Days = Math.max(...(daily.precipitation_probability_max?.slice(0, 3) || [0]));
-      if (maxRainIn3Days >= 50) {
-        alerts.push(`Precipitation Alert: ${maxRainIn3Days}% rain probability in next 48-72h. Clear field furrows and protect harvested yield under tarpaulins.`);
+      alerts.push(`Foliar Spray Window: ${sprayStatus.toUpperCase()} (${idealSprayHours}). ${spraySummary}.`);
+      if (irrigationStatus === 'Delay / Skip') {
+        alerts.push(`Irrigation Advisory: ${irrigationSummary}. ${irrigationDetails}`);
       } else {
-        alerts.push(`Stable Field Conditions: Clear drying window for grain curing and field harvesting operations.`);
+        alerts.push(`Field Status: ${harvestSummary}. ${harvestDetails}`);
+      }
+      if (diseaseRiskStatus === 'High') {
+        alerts.push(`Crop Surveillance: ${diseaseRiskSummary}. ${diseaseRiskDetails}`);
       }
 
-      // Fungal Disease / Pest Alert
-      if (humidityCurrent > 75 && tempCurrent >= 24 && tempCurrent <= 32) {
-        alerts.push(`Fungal Disease Conduciveness: High relative humidity (${humidityCurrent}%) favors powdery mildew/leaf spot pathogens. Inspect crop canopy.`);
-      }
+      const fullLocationDisplay = state ? `${resolvedName}, ${state}, ${country}` : `${resolvedName}, ${country}`;
 
-      return {
-        location: `${cleanLoc}, ${state}`,
-        temperature: tempCurrent,
-        humidity: humidityCurrent,
-        rainfallExpectedMm: rainExpected,
+      const weatherResult = {
+        location: fullLocationDisplay,
+        resolvedLocationName: resolvedName,
+        state: state,
+        country: country,
+        latitude: lat,
+        longitude: lon,
+        timezone: authoritativeTimezone,
+        timezoneAbbreviation: timezoneAbbr,
+        utcOffsetSeconds: utcOffsetSec,
+        currentTimeIso: localTimeIso,
+        currentDateFormatted: currentDateFormatted,
+        currentTimeFormatted: currentTimeFormatted,
+        lastUpdatedFormatted: lastUpdatedFormatted,
+        temperature: currentTemp,
+        apparentTemperature: apparentTemp,
+        humidity: humidity,
+        rainfallExpectedMm: rainExpectedToday,
+        precipitationCurrentMm: precipCurrent,
         windSpeedKmh: windSpeed,
-        condition: currentWmo.category as any,
-        dataSource: 'Live Data' as const,
+        windDirectionDeg: windDirDeg,
+        windDirectionLabel: windDirLabel,
+        surfacePressureHpa: surfacePressure,
+        uvIndex: uvIndexToday,
+        condition: currentWmo.category,
+      conditionDetailed: currentWmo.condition,
+        weatherCode: current.weather_code ?? 0,
+        icon: currentWmo.icon,
+        dataSource: 'Live Open-Meteo API' as const,
+        isLive: true,
+        status: 'success' as const,
+        agriculturalAdvisories: {
+          spray: {
+            status: sprayStatus,
+            summary: spraySummary,
+            details: sprayDetails,
+            idealHours: idealSprayHours
+          },
+          irrigation: {
+            status: irrigationStatus,
+            summary: irrigationSummary,
+            details: irrigationDetails
+          },
+          harvest: {
+            status: harvestStatus,
+            summary: harvestSummary,
+            details: harvestDetails
+          },
+          diseaseRisk: {
+            status: diseaseRiskStatus,
+            summary: diseaseRiskSummary,
+            details: diseaseRiskDetails
+          }
+        },
         forecastDays: forecastDays,
         alerts: alerts
       };
+
+      // Save to memory cache
+      weatherCache.set(cacheKey, { data: weatherResult, timestamp: now });
+      return weatherResult;
     }
-  } catch (err) {
-    console.warn("Live Open-Meteo weather fetch failed, returning accurate regional model:", err);
+  } catch (err: any) {
+    console.warn("Open-Meteo live weather call failed:", err.message);
   }
 
-  // Accurate Grounded Regional Fallback
-  return {
-    location: `${cleanLoc}, ${state}`,
-    temperature: 28,
-    humidity: 62,
-    rainfallExpectedMm: 0.8,
-    windSpeedKmh: 11,
-    condition: 'Partly Cloudy' as const,
-    dataSource: 'Live Data' as const,
-    forecastDays: [
-      { day: 'Today', tempMax: 31, tempMin: 22, condition: 'Partly Cloudy', rainProb: 15, icon: '⛅' },
-      { day: 'Tomorrow', tempMax: 32, tempMin: 23, condition: 'Sunny & Clear', rainProb: 10, icon: '☀️' },
-      { day: 'Day 3', tempMax: 30, tempMin: 22, condition: 'Passing Showers', rainProb: 40, icon: '🌦️' },
-      { day: 'Day 4', tempMax: 31, tempMin: 21, condition: 'Clear Sky', rainProb: 5, icon: '☀️' },
-      { day: 'Day 5', tempMax: 32, tempMin: 22, condition: 'Partly Cloudy', rainProb: 20, icon: '⛅' }
-    ],
-    alerts: [
-      'Optimal Foliar Spray Window: 06:30 AM - 10:00 AM. Low wind speed (11 km/h) ensures high droplet retention.',
-      'Field conditions dry & clear for harvesting, tractor tillage, and inter-cultivation.'
-    ]
-  };
+  // If live call fails but valid cache exists, return cached data with transparent source labeling
+  if (cached && (now - cached.timestamp < 2 * 60 * 60 * 1000)) {
+    const cachedData = { ...cached.data };
+    const minsAgo = Math.round((now - cached.timestamp) / 60000);
+    cachedData.dataSource = `Cached Weather Data (${minsAgo}m ago)` as const;
+    cachedData.isLive = false;
+    cachedData.status = 'cached' as const;
+    return cachedData;
+  }
+
+  // If no live response and no cache, throw clear error
+  throw new Error(`Real-time weather data for '${cleanLoc}' is temporarily unavailable from Open-Meteo. Please verify internet connectivity or retry shortly.`);
 }
 
 // Find matching crop master data
@@ -202,6 +512,11 @@ function resolveCropMaster(cropName?: string): CropMasterData {
   }
   return CROPS_MASTER["Tomato"];
 }
+
+
+ 
+
+  
 
 // 1. Unified Advisor Decision Endpoint
 app.post('/api/advisor', async (req, res) => {
@@ -220,13 +535,26 @@ app.post('/api/advisor', async (req, res) => {
     const area = Number(land_area) || 2;
     const cropData = resolveCropMaster(crop);
     const resolvedCropName = cropData.name;
+    const mandiData = await fetchLiveMandiPrices(
+  'Andhra Pradesh',
+  location,
+  resolvedCropName
+);
+
+console.log(
+  `Mandi: ${location} + ${resolvedCropName} → ${mandiData.records.length} records`
+);
 
     // Quantity calculations
     const defaultQty = Math.round(area * cropData.expectedYieldKgPerAcre);
     const qty = Number(expected_quantity) && Number(expected_quantity) > 0 ? Number(expected_quantity) : defaultQty;
 
     // Dynamic Financial Calculations
-    const currentPriceQuintal = cropData.mandiPricePerQuintal;
+    const liveMandiRecord = mandiData.records[0];
+
+const currentPriceQuintal = liveMandiRecord
+  ? Number(liveMandiRecord.modal_price)
+  : cropData.mandiPricePerQuintal;
     const grossRevenue = Math.round((qty / 100) * currentPriceQuintal);
     const transportTotalCost = Math.round((qty / 100) * cropData.costsPerAcre.transportPerQuintal);
     const netTakeHomeMandi = grossRevenue - transportTotalCost;
@@ -476,7 +804,9 @@ app.post('/api/advisor', async (req, res) => {
 app.get('/api/weather/live', async (req, res) => {
   try {
     const loc = (req.query.location as string) || 'Guntur';
-    const weatherData = await fetchLiveWeather(loc);
+    const weatherData = await fetchLiveWeather({
+  locationName: loc
+});
     res.json(weatherData);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -486,7 +816,9 @@ app.get('/api/weather/live', async (req, res) => {
 app.get('/api/weather/current/:location', async (req, res) => {
   try {
     const loc = req.params.location || 'Guntur';
-    const weatherData = await fetchLiveWeather(loc);
+    const weatherData = await fetchLiveWeather({
+  locationName: loc
+});
     res.json(weatherData);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
